@@ -357,12 +357,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     except WebSocketDisconnect:
         if session_id:
-            manager.disconnect(session_id, connection_type)
+            manager.disconnect(session_id, connection_type, websocket)
             logger.info("Session %s disconnected from %s", session_id, connection_type)
     except Exception as exc:
         logger.error("Error in WebSocket connection: %s", exc, exc_info=True)
         if session_id:
-            manager.disconnect(session_id, connection_type)
+            manager.disconnect(session_id, connection_type, websocket)
         try:
             await websocket.close()
         except Exception:

@@ -132,8 +132,13 @@ class WSClient extends EventEmitter {
         
         this.emit('disconnected', event);
         
-        // Attempt reconnection if not a clean close
-        if (event.code !== 1000) {
+        // 4001 means another tab/reload with this persisted session ID became
+        // the active frontend. Reconnecting here would create an endless
+        // cross-tab replacement loop.
+        if (event.code === 4001) {
+            console.warn('[FL-MCP WS] This tab was replaced by a newer active frontend');
+            this.emit('replaced', event);
+        } else if (event.code !== 1000) {
             this.scheduleReconnect();
         }
     }

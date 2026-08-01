@@ -97,50 +97,104 @@ class MCPWebSocketClient:
         self.pending_requests = {}  # request_id -> asyncio.Future
         self.connected = False
         self._receive_task = None
+        self._supervisor_task = None
+        self._connect_lock = asyncio.Lock()
+        self._connected_event = asyncio.Event()
+        self._stopping = False
+
+    def _is_open(self) -> bool:
+        """Support both legacy and current websockets connection APIs."""
+        if self.ws is None:
+            return False
+        closed = getattr(self.ws, "closed", None)
+        if closed is not None:
+            return not closed
+        state = getattr(self.ws, "state", None)
+        return getattr(state, "name", None) == "OPEN"
         
     async def connect(self):
-        """Connect to backend WebSocket server (one-time, persistent)."""
-        if self.connected and self.ws and not self.ws.closed:
+        """Start the persistent connection supervisor and wait for readiness."""
+        if not self._supervisor_task or self._supervisor_task.done():
+            self._stopping = False
+            self._supervisor_task = asyncio.create_task(self._connection_supervisor())
+        await self.wait_until_connected()
+
+    async def wait_until_connected(self, timeout: float = 30.0):
+        """Wait for an active bridge connection, allowing the supervisor to recover it."""
+        if self.connected and self._is_open():
             return
+        try:
+            await asyncio.wait_for(self._connected_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"FL-MCP bridge is unavailable after {timeout:.0f}s: {self.ws_url}"
+            ) from exc
 
-        logger.info(f"[MCP-WS] Connecting to {self.ws_url} with session {self.session_id}")
-        self.ws = await websockets.connect(self.ws_url)
+    async def _connect_once(self):
+        """Open and handshake one WebSocket connection."""
+        async with self._connect_lock:
+            if self.connected and self._is_open():
+                return
 
-        # Send handshake
-        await self.ws.send(json.dumps({
-            'type': 'handshake',
-            'session_id': self.session_id,
-            'client_version': '1.0.0-mcp',
-        }))
-        
-        # Wait for handshake ack
-        response = await self.ws.recv()
-        data = json.loads(response)
-        
-        if data.get('type') != 'handshake_ack':
-            raise RuntimeError(f"Unexpected handshake response: {data}")
+            logger.info(f"[MCP-WS] Connecting to {self.ws_url} with session {self.session_id}")
+            ws = await websockets.connect(
+                self.ws_url,
+                open_timeout=10,
+                ping_interval=20,
+                ping_timeout=20,
+            )
+            try:
+                await ws.send(json.dumps({
+                    'type': 'handshake',
+                    'session_id': self.session_id,
+                    'client_version': '1.0.0-mcp',
+                }))
+                response = await asyncio.wait_for(ws.recv(), timeout=10)
+                data = json.loads(response)
+                if data.get('type') != 'handshake_ack':
+                    raise RuntimeError(f"Unexpected handshake response: {data}")
+            except Exception:
+                await ws.close()
+                raise
 
-        self.connected = True
-        logger.info(f"[MCP-WS] Connected and handshake complete")
+            self.ws = ws
+            self.connected = True
+            self._connected_event.set()
+            logger.info("[MCP-WS] Connected and handshake complete")
 
-        # Start a single persistent receive loop
-        if not self._receive_task or self._receive_task.done():
-            self._receive_task = asyncio.create_task(self._receive_loop())
+    async def _connection_supervisor(self):
+        """TTS Audio Suite patch: reconnect forever when the bridge is restarted or drops."""
+        retry_delay = 0.5
+        while not self._stopping:
+            try:
+                await self._connect_once()
+                retry_delay = 0.5
+                await self._receive_loop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[MCP-WS] Connection lost: {exc!r}")
+                # TTS Audio Suite patch: the backend uses 4001 to transfer a
+                # persisted session to its newest client. A superseded Codex
+                # process must not reconnect and fight the new owner forever.
+                if getattr(exc, "code", None) == 4001:
+                    self._stopping = True
+            finally:
+                self.connected = False
+                self._connected_event.clear()
+                self.ws = None
+                await self._fail_all_pending(RuntimeError("FL-MCP bridge connection lost"))
+
+            if not self._stopping:
+                logger.info(f"[MCP-WS] Reconnecting in {retry_delay:.1f}s")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 10.0)
     
     async def _receive_loop(self):
         """Receive and process messages from backend."""
-        try:
-            async for message in self.ws:
-                data = json.loads(message)
-                await self._handle_message(data)
-        except websockets.exceptions.ConnectionClosed:  # includes OK(1000)
-            logger.warning(f"[MCP-WS] Connection closed")
-            self.connected = False
-            await self._fail_all_pending(RuntimeError("WebSocket closed"))
-        except Exception as e:
-            logger.error(f"[MCP-WS] Receive loop error: {e}")
-            self.connected = False
-            await self._fail_all_pending(RuntimeError(f"WebSocket error: {e!r}"))
+        async for message in self.ws:
+            data = json.loads(message)
+            await self._handle_message(data)
     
     async def _handle_message(self, data: dict):
         """Handle incoming message from backend."""
@@ -167,8 +221,7 @@ class MCPWebSocketClient:
 
     async def execute_tool(self, tool_name: str, parameters: Dict[str, Any], timeout_ms: int = 30000) -> dict:
         """Execute a tool via WebSocket callback."""
-        if not self.connected or not self.ws:
-            raise RuntimeError("WebSocket not connected")
+        await self.wait_until_connected(timeout=min(timeout_ms / 1000.0, 10.0))
         
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
@@ -198,16 +251,18 @@ class MCPWebSocketClient:
             raise
     
     async def disconnect(self):
-        """Optional explicit shutdown (not used by lifespan)."""
-        if self._receive_task:
-            self._receive_task.cancel()
+        """Stop reconnecting and close the active bridge connection."""
+        self._stopping = True
+        if self._supervisor_task:
+            self._supervisor_task.cancel()
             try:
-                await self._receive_task
+                await self._supervisor_task
             except asyncio.CancelledError:
                 pass
-        if self.ws and not self.ws.closed:
+        if self._is_open():
             await self.ws.close()
         self.connected = False
+        self._connected_event.clear()
         logger.info("[MCP-WS] Disconnected")
 
 
@@ -258,9 +313,7 @@ async def mcp_lifespan(server: FastMCP) -> AsyncIterator[Any]:
                 _WS_CLIENT = MCPWebSocketClient(session_id, ws_url)
                 await _WS_CLIENT.connect()
                 logger.info("[MCP] WebSocket client connected (persistent)")
-            elif not _WS_CLIENT.connected or (_WS_CLIENT.ws and _WS_CLIENT.ws.closed):
-                # Session exists but not connected (e.g., prior close). No auto-reconnect logic here;
-                # just try to connect once.
+            elif not _WS_CLIENT.connected or not _WS_CLIENT._is_open():
                 await _WS_CLIENT.connect()
                 logger.info("[MCP] WebSocket client reconnected (persistent)")
             

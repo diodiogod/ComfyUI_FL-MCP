@@ -240,10 +240,19 @@ class ConnectionManager:
         Returns:
             SessionContext for this session
         """
-        # Initialize session connections dict if needed
+        # Browser tabs share the persisted session ID. Keep exactly one owner for
+        # each connection type and explicitly retire the previous socket. Without
+        # this, a stale/reloaded tab can remain registered and absorb tool calls.
         if session_id not in self.active_connections:
             self.active_connections[session_id] = {}
-        
+
+        previous = self.active_connections[session_id].get(connection_type)
+        if previous is not None and previous is not websocket:
+            try:
+                await previous.close(code=4001, reason="Replaced by a newer FL-MCP connection")
+            except Exception as exc:
+                logger.debug("Failed to close replaced %s socket: %s", connection_type, exc)
+
         # Store connection by type
         self.active_connections[session_id][connection_type] = websocket
 
@@ -259,7 +268,12 @@ class ConnectionManager:
 
         return context
 
-    def disconnect(self, session_id: str, connection_type: str = 'frontend') -> None:
+    def disconnect(
+        self,
+        session_id: str,
+        connection_type: str = 'frontend',
+        websocket: Optional[WebSocket] = None,
+    ) -> None:
         """Disconnect a WebSocket connection.
 
         Note: Session context is kept alive for reconnection window.
@@ -269,7 +283,10 @@ class ConnectionManager:
             connection_type: Type of connection to disconnect ('frontend' or 'mcp')
         """
         if session_id in self.active_connections:
-            if connection_type in self.active_connections[session_id]:
+            current = self.active_connections[session_id].get(connection_type)
+            # A replaced socket may finish after its successor connected. It must
+            # not unregister the newer live connection.
+            if current is not None and (websocket is None or current is websocket):
                 del self.active_connections[session_id][connection_type]
                 logger.info(f"Session {session_id} - {connection_type} disconnected")
             
